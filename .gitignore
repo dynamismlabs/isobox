@@ -1,3 +1,7 @@
 .images/
 .bin/
 node_modules/
+
+# Secrets: the Cloudflare token and the service's secret (docs/hosting.md)
+.env
+.env.*
