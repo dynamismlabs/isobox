@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  # Docs alone don't need ten images built
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+
+  worker:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: cloudflare
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  images:
+    # Each language's image, and its hello world through the dispatcher
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript, typescript, python, java, cpp, csharp, go, kotlin, swift, rust]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/images.js build ${{ matrix.language }}
+      - run: node scripts/images.js smoke ${{ matrix.language }}
+      - name: Through the dispatcher
+        env:
+          RUNNER_SERVICE_SECRET: ci-secret
+        run: |
+          node scripts/images.js dispatch --addr 127.0.0.1:8787 > dispatch.log 2>&1 &
+          timeout 180 sh -c 'until curl -sf http://127.0.0.1:8787/health; do sleep 1; done' || { cat dispatch.log; exit 1; }
+          node scripts/images.js smoke --url http://127.0.0.1:8787 ${{ matrix.language }}

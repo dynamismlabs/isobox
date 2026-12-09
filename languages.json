@@ -1,0 +1,124 @@
+{
+  "release": 1,
+  "languages": {
+    "javascript": {
+      "name": "JavaScript",
+      "version": "Node.js 24.22.0",
+      "image": "node:24.22.0-slim",
+      "sourceFile": "script.js",
+      "run": "node script.js",
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 256000 },
+      "hello": "const name = require('fs').readFileSync(0, 'utf8').trim();\nconsole.log(`hello, ${name}`);\n"
+    },
+    "typescript": {
+      "name": "TypeScript",
+      "version": "TypeScript 7.0.2 on Node.js 24.22.0",
+      "image": "runner-base/typescript:7.0.2-1",
+      "build": "typescript",
+      "sourceFile": "script.ts",
+      "compile": "tsc --target ES2022 --lib ES2023 --module commonjs --typeRoots /usr/local/lib/node_modules/@types --types node script.ts",
+      "run": "node script.js",
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 256000 },
+      "hello": "const name: string = require('fs').readFileSync(0, 'utf8').trim();\nconsole.log(`hello, ${name}`);\n"
+    },
+    "python": {
+      "name": "Python",
+      "version": "Python 3.14.8",
+      "image": "python:3.14.8-slim",
+      "sourceFile": "script.py",
+      "run": "python3 script.py",
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 256000 },
+      "hello": "print(f\"hello, {input()}\")\n"
+    },
+    "java": {
+      "name": "Java",
+      "version": "Java 25 (Temurin 25.0.4.1)",
+      "image": "eclipse-temurin:25.0.4.1_1-jdk-noble",
+      "sourceFile": "Main.java",
+      "compile": "javac -J-Xmx512m -J-XX:+UseSerialGC -J-XX:TieredStopAtLevel=1 -encoding UTF-8 -nowarn -Xmaxerrs 20 Main.java",
+      "run": "java -Xmx256m -Xss8m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:-UsePerfData Main",
+      "compileMemoryKb": 1024000,
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 512000 },
+      "hello": "import java.util.Scanner;\n\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\"hello, \" + new Scanner(System.in).nextLine());\n    }\n}\n"
+    },
+    "cpp": {
+      "name": "C++",
+      "version": "GCC 16.2.0 (C++23)",
+      "image": "runner-base/cpp:16.2.0-1",
+      "build": "cpp",
+      "sourceFile": "main.cpp",
+      "compile": "g++ -std=gnu++23 -O0 -D_GLIBCXX_ASSERTIONS -Werror=return-type -I/opt/pch -fmax-errors=20 -fdiagnostics-plain-output -fdiagnostics-column-unit=byte -o main main.cpp",
+      "run": "./main",
+      "compileMemoryKb": 1024000,
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 256000 },
+      "cloudflare": { "diskMb": 6000 },
+      "hello": "#include <bits/stdc++.h>\n\nint main() {\n    std::string name;\n    std::getline(std::cin, name);\n    std::cout << \"hello, \" << name << \"\\n\";\n}\n"
+    },
+    "csharp": {
+      "name": "C#",
+      "version": ".NET 10 (SDK 10.0.402)",
+      "image": "mcr.microsoft.com/dotnet/sdk:10.0.402-noble",
+      "sourceFile": "Main.cs",
+      "compile": "printf '%s' '{\"runtimeOptions\":{\"tfm\":\"net10.0\",\"framework\":{\"name\":\"Microsoft.NETCore.App\",\"version\":\"10.0.0\"},\"configProperties\":{\"System.GC.Concurrent\":false,\"System.Globalization.Invariant\":true}}}' > Main.runtimeconfig.json && dotnet /usr/share/dotnet/sdk/*/Roslyn/bincore/csc.dll -nologo -noconfig -nostdlib -target:exe -langversion:latest -optimize- -debug:portable -out:Main.dll $(printf -- '-r:%s ' /usr/share/dotnet/packs/Microsoft.NETCore.App.Ref/*/ref/net10.0/*.dll) Main.cs",
+      "run": "dotnet Main.dll",
+      "env": {
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+        "DOTNET_NOLOGO": "1",
+        "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+        "DOTNET_EnableDiagnostics": "0",
+        "DOTNET_EnableWriteXorExecute": "0"
+      },
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 512000 },
+      "cloudflare": { "diskMb": 6000 },
+      "hello": "using System;\n\nclass Program {\n    static void Main() {\n        Console.WriteLine($\"hello, {Console.ReadLine()}\");\n    }\n}\n"
+    },
+    "go": {
+      "name": "Go",
+      "version": "Go 1.27.2",
+      "image": "runner-base/go:1.27.2",
+      "build": "go",
+      "sourceFile": "main.go",
+      "compile": "go build -o main main.go",
+      "run": "./main",
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 256000 },
+      "cloudflare": { "diskMb": 6000 },
+      "hello": "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tname, _ := bufio.NewReader(os.Stdin).ReadString('\\n')\n\tfmt.Printf(\"hello, %s\", name)\n}\n"
+    },
+    "kotlin": {
+      "name": "Kotlin",
+      "version": "Kotlin 2.4.21 on Java 25",
+      "image": "runner-base/kotlin:2.4.21",
+      "build": "kotlin",
+      "sourceFile": "Main.kt",
+      "compile": "kotlinc-aot -nowarn -no-reflect -Xdisable-default-scripting-plugin -d . Main.kt",
+      "run": "java -Xmx256m -Xss8m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:-UsePerfData -cp /opt/kotlinc/lib/kotlin-stdlib.jar:. MainKt",
+      "compileMemoryKb": 1024000,
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 512000 },
+      "cloudflare": { "vcpu": 2 },
+      "hello": "fun main() {\n    println(\"hello, ${readln()}\")\n}\n"
+    },
+    "swift": {
+      "name": "Swift",
+      "version": "Swift 6.4.1",
+      "image": "swift:6.4.1-noble",
+      "sourceFile": "main.swift",
+      "compile": "swiftc -swift-version 5 -Onone -gline-tables-only -suppress-warnings -diagnostic-style llvm -o main main.swift",
+      "run": "./main",
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 512000 },
+      "cloudflare": { "diskMb": 12000 },
+      "hello": "print(\"hello, \\(readLine() ?? \"\")\")\n"
+    },
+    "rust": {
+      "name": "Rust",
+      "version": "Rust 1.99.0 (2024 edition)",
+      "image": "rust:1.99.0-slim",
+      "sourceFile": "main.rs",
+      "compile": "rustc --edition 2024 -C opt-level=1 -C overflow-checks=on -C strip=debuginfo -A warnings --error-format=short -o main main.rs",
+      "run": "./main",
+      "compileMemoryKb": 1024000,
+      "limits": { "cpuSeconds": 5, "wallSeconds": 10, "memoryKb": 512000 },
+      "cloudflare": { "diskMb": 6000 },
+      "hello": "use std::io;\n\nfn main() {\n    let mut name = String::new();\n    io::stdin().read_line(&mut name).unwrap();\n    println!(\"hello, {}\", name.trim());\n}\n"
+    }
+  }
+}

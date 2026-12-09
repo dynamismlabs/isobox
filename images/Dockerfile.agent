@@ -1,0 +1,26 @@
+# A language's image with the runner agent added: what every host runs
+# (Cloudflare Containers, a Docker host with the dispatcher, or anything else
+# that runs containers). Built by scripts/images.js, with the repo as the
+# context, on the language's own image (languages.json: an official image, or
+# one built from images/<language>).
+#
+# Always passed by scripts/images.js; the default only fails clearly
+ARG BASE_IMAGE=pass-the-base-image-build-arg
+
+# The agent is a static Go binary, cross-compiled for the target platform
+FROM --platform=$BUILDPLATFORM golang:1.27.2 AS agent
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src
+COPY go.mod languages.go languages.json ./
+COPY agent/ ./agent/
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o /runner-agent ./agent
+
+FROM ${BASE_IMAGE}
+ARG LANGUAGE
+ENV RUNNER_LANGUAGE=${LANGUAGE}
+COPY --from=agent /runner-agent /usr/local/bin/runner-agent
+# The agent starts as root and runs each program as nobody
+USER root
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/runner-agent", "serve"]
