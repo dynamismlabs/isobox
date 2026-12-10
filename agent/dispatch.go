@@ -6,8 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -20,10 +20,10 @@ import (
 	"runner"
 )
 
-// dispatch serves POST /run/{language} on a Docker host, starting a fresh,
-// locked-down container of the language's image for each run. With
-// -runtime runsc the containers run under gVisor, which a public server should
-// use: plain containers share the host's kernel.
+// dispatch serves POST /v1/run on a Docker host, starting a fresh, locked-down
+// container of the language's image for each run. With -runtime runsc the
+// containers run under gVisor, which a public server should use: plain
+// containers share the host's kernel.
 func dispatch(args []string) {
 	flags := flag.NewFlagSet("dispatch", flag.ExitOnError)
 	addr := flags.String("addr", ":8787", "listen address")
@@ -46,40 +46,50 @@ func dispatch(args []string) {
 		log.Fatal("RUNNER_SERVICE_SECRET must be set")
 	}
 
+	run := func(ctx context.Context, j *job, body []byte) (*Result, error) {
+		return runInContainer(ctx, images[j.language.ID], *containerRuntime, j, body)
+	}
+	log.Printf("runner-agent dispatching on %s for %d languages", *addr, len(images))
+	log.Fatal(http.ListenAndServe(*addr, dispatchHandler(images, secret, *concurrency, run)))
+}
+
+// dispatchHandler is the API: it checks each request, and has `run` run it
+func dispatchHandler(images map[string]string, secret string, concurrency int, run func(context.Context, *job, []byte) (*Result, error)) http.Handler {
 	served := []*runner.Language{}
 	for _, language := range runner.All() {
 		if images[language.ID] != "" {
 			served = append(served, language)
 		}
 	}
+	slots := make(chan struct{}, concurrency)
 
-	slots := make(chan struct{}, *concurrency)
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /v1/languages", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, languageList(served))
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/languages" {
-			writeJSON(w, http.StatusOK, languageList(served))
-			return
-		}
-		if r.Method == http.MethodGet {
-			w.Write([]byte("ok"))
-			return
-		}
-		language := strings.TrimPrefix(r.URL.Path, "/run/")
-		if r.Method != http.MethodPost || language == r.URL.Path {
-			http.NotFound(w, r)
-			return
-		}
+		writeProblem(w, errNotFound)
+	})
+	mux.HandleFunc("POST /v1/run", func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r, secret) {
-			writeJSON(w, http.StatusUnauthorized, Response{Error: "unauthorized"})
+			writeProblem(w, errUnauthorized)
 			return
 		}
-		image, ok := images[language]
-		if !ok || runner.Lookup(language) == nil {
-			writeJSON(w, http.StatusNotFound, Response{Error: fmt.Sprintf("no language %q", language)})
+		body, p := readBody(w, r)
+		if p != nil {
+			writeProblem(w, p)
 			return
 		}
-		req, j, ok := decodeRequest(w, r, runner.Lookup(language))
-		if !ok {
+		req, p := parseRequest(body)
+		if p != nil {
+			writeProblem(w, p)
+			return
+		}
+		if images[req.Language] == "" {
+			writeProblem(w, problem(http.StatusBadRequest, "unknown_language", "This host has no image for %s", req.Language))
 			return
 		}
 
@@ -90,22 +100,19 @@ func dispatch(args []string) {
 			return
 		}
 
-		response, err := runInContainer(r.Context(), image, *containerRuntime, req, j)
+		result, err := run(r.Context(), plan(runner.Lookup(req.Language), req), body)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, Response{Error: err.Error()})
+			writeProblem(w, runnerError("The run's container failed: %v", err))
 			return
 		}
-		writeJSON(w, http.StatusOK, response)
+		writeJSON(w, http.StatusOK, result)
 	})
-
-	log.Printf("runner-agent dispatching on %s for %d languages", *addr, len(images))
-	log.Fatal(http.ListenAndServe(*addr, mux))
+	return mux
 }
 
-// dockerArgs locks the container down the way the app's local Docker backend
-// does (src/services/server/runner/backends/docker.ts): no network, a
-// read-only filesystem apart from /tmp, nobody, no capabilities, and limits on
-// CPU, memory and processes.
+// dockerArgs locks the container down: no network, a read-only filesystem
+// apart from /tmp, nobody, no capabilities, and limits on CPU, memory and
+// processes.
 func dockerArgs(name, image, containerRuntime string, memoryKb int) []string {
 	if memoryKb <= 0 {
 		memoryKb = 512000
@@ -132,19 +139,14 @@ func dockerArgs(name, image, containerRuntime string, memoryKb int) []string {
 	return append(args, "--entrypoint", "/usr/local/bin/runner-agent", image, "once")
 }
 
-func runInContainer(ctx context.Context, image, containerRuntime string, req *Request, j *job) (Response, error) {
+func runInContainer(ctx context.Context, image, containerRuntime string, j *job, body []byte) (*Result, error) {
 	id := make([]byte, 8)
 	rand.Read(id)
 	name := "run-" + hex.EncodeToString(id)
 
-	body, err := json.Marshal(req)
-	if err != nil {
-		return Response{}, err
-	}
-
-	// The agent inside enforces the request's own timeout; this one covers
-	// starting the container
-	ctx, cancel := context.WithTimeout(ctx, j.timeout()+30*time.Second)
+	// The agent inside enforces the run's own limits; this covers starting
+	// the container too
+	ctx, cancel := context.WithTimeout(ctx, j.longest()+30*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "docker", dockerArgs(name, image, containerRuntime, j.containerMemoryKb())...)
@@ -158,15 +160,21 @@ func runInContainer(ctx context.Context, image, containerRuntime string, req *Re
 		exec.Command("docker", "rm", "--force", name).Run()
 	}
 
-	var response Response
-	if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+	var answer struct {
+		Result
+		Error *Problem `json:"error"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &answer); err != nil {
 		message := strings.TrimSpace(stderr.String())
 		if message == "" && runErr != nil {
 			message = runErr.Error()
 		}
-		return Response{}, fmt.Errorf("the run container failed: %s", truncate(message, 500))
+		return nil, errors.New(truncate(message, 500))
 	}
-	return response, nil
+	if answer.Error != nil {
+		return nil, errors.New(answer.Error.Message)
+	}
+	return &answer.Result, nil
 }
 
 func truncate(text string, n int) string {

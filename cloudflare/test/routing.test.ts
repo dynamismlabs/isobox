@@ -5,7 +5,6 @@ import {
   authorized,
   bindingFor,
   classFor,
-  languageFromPath,
   languageList,
   LANGUAGES,
 } from '../src/routing.ts';
@@ -22,18 +21,16 @@ test('lists the languages without their images', () => {
   const { languages } = languageList();
   const python = languages.find((language) => language.id === 'python');
   assert.equal(languages.length, LANGUAGES.length);
-  assert.equal(python?.run, 'python3 script.py');
+  assert.equal(python?.runCommand, 'python3 script.py');
+  assert.equal(python?.compileCommand, null);
+  assert.deepEqual(python?.limits, {
+    cpuSeconds: 5,
+    wallSeconds: 10,
+    memoryKb: 256000,
+    outputKb: 1024,
+  });
   assert.equal('image' in (python || {}), false);
-  assert.equal('compile' in (python || {}), false);
-  assert.ok(languages.find((language) => language.id === 'java')?.compile);
-});
-
-test('reads the language from POST /run/{language}', () => {
-  assert.equal(languageFromPath('/run/java'), 'java');
-  assert.equal(languageFromPath('/run/cpp'), 'cpp');
-  assert.equal(languageFromPath('/run/cobol'), null);
-  assert.equal(languageFromPath('/run/java/extra'), null);
-  assert.equal(languageFromPath('/run'), null);
+  assert.ok(languages.find((language) => language.id === 'java')?.compileCommand);
 });
 
 test('names bindings and classes the way the wrangler config does', () => {

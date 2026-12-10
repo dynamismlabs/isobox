@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -16,13 +17,12 @@ import (
 	"runner"
 )
 
-// The run script is for Linux, as in every language image: GNU timeout and
-// date, and Linux's ulimit. CI runs these tests on Linux; on a Mac, run them
-// in Docker (README.md).
-func needLinuxTools(t *testing.T) {
+// Programs run under Linux's limits, as in every language image. CI runs these
+// tests on Linux; on a Mac, run them in Docker (README.md).
+func needLinux(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("timeout"); err != nil || runtime.GOOS != "linux" {
-		t.Skip("the run script needs Linux")
+	if runtime.GOOS != "linux" {
+		t.Skip("running programs needs Linux")
 	}
 }
 
@@ -33,190 +33,227 @@ func shell(compile string) *runner.Language {
 		SourceFile: "main.sh",
 		Compile:    compile,
 		Run:        "sh main.sh",
-		Limits:     runner.Limits{CPUSeconds: 2, WallSeconds: 3, MemoryKb: 64000},
+		Limits:     runner.Limits{CPUSeconds: 2, WallSeconds: 3, MemoryKb: 64000, OutputKb: 1024},
 	}
 }
 
-func mustPlan(t *testing.T, language *runner.Language, req *Request) *job {
+func mustRun(t *testing.T, language *runner.Language, req *Request, processes int) *Result {
 	t.Helper()
-	j, err := plan(language, req)
+	needLinux(t)
+	result, err := execute(context.Background(), plan(language, req), processes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return j
+	return result
 }
 
 func TestRunsAProgramWithItsInput(t *testing.T) {
-	needLinuxTools(t)
-	j := mustPlan(t, shell(""), &Request{Source: `read name; echo "hello, $name"; echo oops >&2`, Stdin: "world\n"})
+	res := mustRun(t, shell(""), &Request{Source: `read name; echo "hello, $name"; echo oops >&2`, Stdin: "world\n"}, 0)
 
-	res := execute(context.Background(), j, nil)
-
-	if res.Error != "" || res.Compile != nil || res.Run == nil {
+	if res.Status != "ok" || res.ExitCode == nil || *res.ExitCode != 0 {
 		t.Fatalf("got %+v", res)
 	}
-	if res.Run.ExitCode != 0 || res.Run.Stdout != "hello, world\n" || res.Run.Stderr != "oops\n" {
-		t.Fatalf("got %+v", res.Run)
+	if res.Stdout != "hello, world\n" || res.Stderr != "oops\n" || res.CompileOutput != "" {
+		t.Fatalf("got %+v", res)
 	}
-	if res.Run.WallSeconds <= 0 {
-		t.Fatalf("no run time: %+v", res.Run)
+	if res.WallSeconds <= 0 {
+		t.Fatalf("no run time: %+v", res)
 	}
 }
 
 func TestCompilesThenRuns(t *testing.T) {
-	needLinuxTools(t)
 	language := shell("echo compiling; cp main.sh built.sh")
 	language.Run = "sh built.sh"
-	j := mustPlan(t, language, &Request{Source: "echo built"})
 
-	res := execute(context.Background(), j, nil)
+	res := mustRun(t, language, &Request{Source: "echo built"}, 0)
 
-	if res.Compile == nil || res.Compile.ExitCode != 0 || res.Compile.Output != "compiling\n" {
-		t.Fatalf("compile: %+v", res.Compile)
-	}
-	if res.Run == nil || res.Run.Stdout != "built\n" {
-		t.Fatalf("run: %+v", res.Run)
-	}
-}
-
-func TestStopsAtACompileError(t *testing.T) {
-	needLinuxTools(t)
-	j := mustPlan(t, shell("echo 'main.sh:1: bad' >&2; exit 3"), &Request{Source: "echo never"})
-
-	res := execute(context.Background(), j, nil)
-
-	if res.Compile == nil || res.Compile.ExitCode != 3 || res.Compile.Output != "main.sh:1: bad\n" || res.Run != nil {
+	if res.Status != "ok" || res.CompileOutput != "compiling\n" || res.Stdout != "built\n" {
 		t.Fatalf("got %+v", res)
 	}
 }
 
-func TestEnforcesTheLimits(t *testing.T) {
-	needLinuxTools(t)
+func TestStopsAtACompileError(t *testing.T) {
+	res := mustRun(t, shell("echo 'main.sh:1: bad' >&2; exit 3"), &Request{Source: "echo never"}, 0)
+
+	if res.Status != "compile_error" || res.CompileOutput != "main.sh:1: bad\n" || res.ExitCode != nil || res.Stdout != "" || res.WallSeconds != 0 {
+		t.Fatalf("got %+v", res)
+	}
+}
+
+func TestSaysHowAProgramEnded(t *testing.T) {
 	cases := []struct {
-		name, source string
-		limits       runner.Limits
-		want         []int
+		name, source, status string
+		limits               runner.Limits
+		exitCode             int
 	}{
-		{"CPU", "while :; do :; done", runner.Limits{CPUSeconds: 1, WallSeconds: 5}, []int{152, 137}},
-		{"wall clock", "sleep 30", runner.Limits{WallSeconds: 1}, []int{124}},
-		{"output", "yes | head -c 3000000", runner.Limits{OutputKb: 1}, []int{153}},
-		{"exit code", "exit 7", runner.Limits{}, []int{7}},
+		{"fails", "exit 7", "failed", runner.Limits{}, 7},
+		{"crashes", "kill -SEGV $$", "failed", runner.Limits{}, 139},
+		{"isn't there", "exec ./nothing", "failed", runner.Limits{}, 127},
+		{"uses up its CPU time", "while :; do :; done", "timed_out", runner.Limits{CPUSeconds: 1, WallSeconds: 5}, 152},
+		{"uses up its CPU time, ignoring the warning", "trap '' XCPU; while :; do :; done", "timed_out", runner.Limits{CPUSeconds: 1, WallSeconds: 5}, 137},
+		{"runs too long", "sleep 30", "timed_out", runner.Limits{WallSeconds: 1}, 137},
+		{"runs too long in the background", "sleep 30 & wait", "timed_out", runner.Limits{WallSeconds: 1}, 137},
+		{"prints too much", "exec yes", "output_limit", runner.Limits{OutputKb: 1}, 153},
+		{"prints too much, ignoring the signal", "trap '' XFSZ; yes; exit 1", "output_limit", runner.Limits{OutputKb: 1}, 1},
+		{"prints too much, then waits", "trap '' XFSZ; yes; sleep 30", "output_limit", runner.Limits{OutputKb: 1, WallSeconds: 20}, 137},
+		{"prints too many errors", "exec yes >&2", "output_limit", runner.Limits{OutputKb: 1}, 153},
+		// A program's own exit code isn't taken for one of the runner's
+		{"exits with a time-out's code", "exit 124", "failed", runner.Limits{}, 124},
+		{"exits with the CPU limit's code", "exit 152", "failed", runner.Limits{}, 152},
+		{"exits with the output limit's code", "exit 153", "failed", runner.Limits{}, 153},
+		{"exits with a kill's code", "exit 137", "failed", runner.Limits{}, 137},
+		// dd holds a block this big in memory
+		{"uses too much memory", "exec dd if=/dev/zero of=/dev/null bs=200M count=1000", "out_of_memory", runner.Limits{MemoryKb: 64000}, 137},
+		{"uses the memory it may", "dd if=/dev/zero of=/dev/null bs=20M count=20 2>/dev/null", "ok", runner.Limits{MemoryKb: 64000}, 0},
 	}
 	for _, c := range cases {
-		j := mustPlan(t, shell(""), &Request{Source: c.source, Limits: c.limits})
-		started := time.Now()
+		t.Run(c.name, func(t *testing.T) {
+			started := time.Now()
 
-		res := execute(context.Background(), j, nil)
+			res := mustRun(t, shell(""), &Request{Source: c.source, Limits: c.limits}, 0)
 
-		if res.Run == nil {
-			t.Errorf("%s: got %+v", c.name, res)
-			continue
-		}
-		ok := false
-		for _, code := range c.want {
-			ok = ok || res.Run.ExitCode == code
-		}
-		if !ok {
-			t.Errorf("%s: exit %d, want one of %v", c.name, res.Run.ExitCode, c.want)
-		}
-		if time.Since(started) > 10*time.Second {
-			t.Errorf("%s: took %s", c.name, time.Since(started))
-		}
+			if res.Status != c.status || res.ExitCode == nil || *res.ExitCode != c.exitCode {
+				code := -1
+				if res.ExitCode != nil {
+					code = *res.ExitCode
+				}
+				t.Errorf("got %s, exit %d; want %s, exit %d (stderr %q)", res.Status, code, c.status, c.exitCode, res.Stderr)
+			}
+			if time.Since(started) > 5*time.Second {
+				t.Errorf("took %s", time.Since(started))
+			}
+		})
+	}
+}
+
+func TestKeepsTheOutputOfAProgramItStops(t *testing.T) {
+	res := mustRun(t, shell(""), &Request{Source: "echo first; sleep 30", Limits: runner.Limits{WallSeconds: 1}}, 0)
+
+	if res.Status != "timed_out" || res.Stdout != "first\n" || res.WallSeconds < 1 {
+		t.Fatalf("got %+v", res)
+	}
+
+	res = mustRun(t, shell(""), &Request{Source: "exec yes", Limits: runner.Limits{OutputKb: 2}}, 0)
+	if len(res.Stdout) != 2048 {
+		t.Fatalf("kept %d bytes of 2048", len(res.Stdout))
+	}
+}
+
+func TestCapsTheProcesses(t *testing.T) {
+	// More than the cap allows, however many this user already runs
+	source := `i=0; while [ $i -lt 400 ]; do sleep 2 & i=$((i+1)); done; echo all`
+
+	res := mustRun(t, shell(""), &Request{Source: source}, 100)
+
+	if res.Status != "failed" || strings.Contains(res.Stdout, "all") {
+		t.Fatalf("got %+v", res)
+	}
+}
+
+func TestAProgramCantForgeItsResult(t *testing.T) {
+	// It can reach its output's files by name, and swap them if they're its own
+	source := `ln -sf /etc/passwd ../stdout; ln -sf /etc/passwd ../stderr; echo real; exit 3`
+
+	res := mustRun(t, shell(""), &Request{Source: source}, 0)
+
+	if res.Status != "failed" || *res.ExitCode != 3 || strings.Contains(res.Stdout+res.Stderr, "root:") || !strings.Contains(res.Stdout, "real") {
+		t.Fatalf("got %+v", res)
+	}
+}
+
+func TestAProgramCanOpenItsStreamsByName(t *testing.T) {
+	res := mustRun(t, shell(""), &Request{Source: `cat /dev/stdin >> /dev/stdout; echo err >> /dev/stderr`, Stdin: "in\n"}, 0)
+
+	if res.Status != "ok" || res.Stdout != "in\n" || res.Stderr != "err\n" {
+		t.Fatalf("got %+v", res)
 	}
 }
 
 func TestKeepsTheAgentsSecretsFromThePrograms(t *testing.T) {
-	needLinuxTools(t)
-	os.Setenv("RUNNER_AGENT_SECRET", "s3cret")
-	defer os.Unsetenv("RUNNER_AGENT_SECRET")
-	j := mustPlan(t, shell(""), &Request{Source: "env", Env: map[string]string{"GREETING": "hi"}})
+	t.Setenv("RUNNER_AGENT_SECRET", "s3cret")
 
-	res := execute(context.Background(), j, nil)
+	res := mustRun(t, shell(""), &Request{Source: "env", Env: map[string]string{"GREETING": "hi there"}}, 0)
 
-	if res.Run == nil || strings.Contains(res.Run.Stdout, "s3cret") {
+	if res.Status != "ok" || strings.Contains(res.Stdout, "s3cret") {
 		t.Fatalf("the secret reached the program, or it didn't run: %+v", res)
 	}
-	if !strings.Contains(res.Run.Stdout, "GREETING=hi") || !strings.Contains(res.Run.Stdout, "HOME=/tmp") {
-		t.Fatalf("the program's environment is missing variables: %s", res.Run.Stdout)
+	if !strings.Contains(res.Stdout, "GREETING=hi there\n") || !strings.Contains(res.Stdout, "HOME=/tmp\n") {
+		t.Fatalf("the program's environment is missing variables: %s", res.Stdout)
 	}
 }
 
-func TestFillsInTheLanguagesDefaults(t *testing.T) {
-	language := shell("make")
-	language.Env = map[string]string{"A": "1"}
-	language.CompileMemoryKb = 512000
+func TestLeavesNothingBehind(t *testing.T) {
+	before, _ := filepath.Glob(filepath.Join(os.TempDir(), "run-*"))
 
-	j := mustPlan(t, language, &Request{Source: "x", Env: map[string]string{"B": "2"}})
+	mustRun(t, shell(""), &Request{Source: "echo x > made; mkdir folder; echo y > folder/made"}, 0)
 
-	if j.sourceFile != "main.sh" || j.compile != "make" || j.run != "sh main.sh" {
-		t.Fatalf("got %+v", j)
-	}
-	if j.env["A"] != "1" || j.env["B"] != "2" {
-		t.Fatalf("env %v", j.env)
-	}
-	if j.limits != (runner.Limits{CPUSeconds: 2, WallSeconds: 3, MemoryKb: 64000, OutputKb: defaultOutputKb}) {
-		t.Fatalf("limits %+v", j.limits)
-	}
-	if j.containerMemoryKb() != 512000 {
-		t.Fatalf("the compiler's memory should win: %d", j.containerMemoryKb())
-	}
-	if j.timeout() != time.Duration(compileSeconds+3+15)*time.Second {
-		t.Fatalf("timeout %s", j.timeout())
-	}
-
-	j = mustPlan(t, language, &Request{Source: "x", SourceFile: "Prog.sh", Compile: "true", Run: "sh Prog.sh", Limits: runner.Limits{CPUSeconds: 9}})
-	if j.sourceFile != "Prog.sh" || j.compile != "true" || j.run != "sh Prog.sh" || j.limits.CPUSeconds != 9 {
-		t.Fatalf("the request's settings should win: %+v", j)
+	if after, _ := filepath.Glob(filepath.Join(os.TempDir(), "run-*")); len(after) != len(before) {
+		t.Fatalf("left %v", after)
 	}
 }
 
-func TestRejectsBadRequests(t *testing.T) {
-	cases := map[string]*Request{
-		"no source":            {},
-		"a folder in the name": {Source: "x", SourceFile: "../x"},
-		"the script's file":    {Source: "x", SourceFile: ".run.sh"},
-		"a bad variable":       {Source: "x", Env: map[string]string{"A=B": "c"}},
-		"the script's limits":  {Source: "x", Env: map[string]string{"RUN_CPU_SECONDS": "999"}},
-		"the agent's settings": {Source: "x", Env: map[string]string{"RUNNER_AGENT_SECRET": ""}},
-		"too much CPU":         {Source: "x", Limits: runner.Limits{CPUSeconds: maxCPUSeconds + 1}},
-		"too long":             {Source: "x", Limits: runner.Limits{WallSeconds: maxWallSeconds + 1}},
-		"too much output":      {Source: "x", Limits: runner.Limits{OutputKb: maxOutputKb + 1}},
+func TestStopsWhenTheCallerGoesAway(t *testing.T) {
+	needLinux(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+
+	_, err := execute(ctx, plan(shell(""), &Request{Source: "sleep 30", Limits: runner.Limits{WallSeconds: 20}}), 0)
+
+	if err == nil || time.Since(started) > 2*time.Second {
+		t.Fatalf("got %v after %s", err, time.Since(started))
 	}
-	for name, req := range cases {
-		if _, err := plan(shell(""), req); err == nil {
-			t.Errorf("%s: expected an error", name)
+}
+
+// What a caller reads: every field, every time
+func TestEveryFieldIsAlwaysThere(t *testing.T) {
+	want := []string{"status", "stdout", "stderr", "exitCode", "wallSeconds", "compileOutput"}
+	for _, result := range []*Result{
+		mustRun(t, shell(""), &Request{Source: "true"}, 0),
+		mustRun(t, shell("exit 1"), &Request{Source: "true"}, 0),
+	} {
+		var out bytes.Buffer
+		writeValue(&out, result)
+		var fields map[string]json.RawMessage
+		json.Unmarshal(out.Bytes(), &fields)
+		for _, name := range want {
+			if _, ok := fields[name]; !ok {
+				t.Errorf("no %s in %s", name, out.String())
+			}
 		}
-	}
-	if _, err := plan(nil, &Request{Source: "x"}); err == nil {
-		t.Error("an unknown language must be refused")
+		if len(fields) != len(want) {
+			t.Errorf("want only %v: %s", want, out.String())
+		}
 	}
 }
 
 func TestOnceRunsTheImagesLanguage(t *testing.T) {
-	needLinuxTools(t)
-	os.Setenv("RUNNER_LANGUAGE", "javascript")
-	defer os.Unsetenv("RUNNER_LANGUAGE")
+	needLinux(t)
+	t.Setenv("RUNNER_LANGUAGE", "javascript")
 	// JavaScript's settings, replaced to run a shell script
-	body, _ := json.Marshal(Request{Source: "echo once", SourceFile: "main.sh", Run: "sh main.sh"})
+	body := `{"language": "javascript", "source": "echo '<once>'", "sourceFile": "main.sh", "runCommand": "sh main.sh"}`
 	var out bytes.Buffer
 
-	if code := once(bytes.NewReader(body), &out); code != 0 {
+	if code := once(strings.NewReader(body), &out); code != 0 {
 		t.Fatalf("exit %d: %s", code, out.String())
 	}
-	var res Response
-	json.Unmarshal(out.Bytes(), &res)
-	if res.Run == nil || res.Run.Stdout != "once\n" {
+	if !strings.Contains(out.String(), `"stdout":"<once>\n"`) {
 		t.Fatalf("got %s", out.String())
 	}
 
-	out.Reset()
-	if code := once(strings.NewReader(`{"source": ""}`), &out); code == 0 || !strings.Contains(out.String(), "source is required") {
-		t.Fatalf("a bad request should fail: %d %s", code, out.String())
+	for body, want := range map[string]string{
+		`{"language": "javascript"}`:            "source is required",
+		`{"language": "python", "source": "x"}`: "This container doesn't run python",
+	} {
+		out.Reset()
+		if code := once(strings.NewReader(body), &out); code == 0 || !strings.Contains(out.String(), want) {
+			t.Fatalf("a bad request should fail: %d %s", code, out.String())
+		}
 	}
 }
 
 func TestAuthorized(t *testing.T) {
-	r := httptest.NewRequest(http.MethodPost, "/run", nil)
+	r := httptest.NewRequest(http.MethodPost, "/v1/run", nil)
 	if !authorized(r, "") {
 		t.Fatal("an empty secret allows everything")
 	}
@@ -244,34 +281,93 @@ func TestDockerArgsLockTheContainerDown(t *testing.T) {
 	}
 }
 
-func TestServeRunsOnceThenRefuses(t *testing.T) {
-	needLinuxTools(t)
-	handler := serveHandler(shell(""), "s", 1)
-	post := func(token, body string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "/run", strings.NewReader(body))
+func request(handler http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		return w
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	return w
+}
+
+// An answer's status and its error's code
+func errorCode(w *httptest.ResponseRecorder) string {
+	var answer failure
+	if json.Unmarshal(w.Body.Bytes(), &answer) != nil || answer.Error == nil {
+		return ""
+	}
+	return answer.Error.Code
+}
+
+func TestDispatchAnswersRequests(t *testing.T) {
+	zero := 0
+	var ran *job
+	fail := false
+	handler := dispatchHandler(map[string]string{"python": "an-image"}, "s", 1, func(_ context.Context, j *job, body []byte) (*Result, error) {
+		ran = j
+		if fail {
+			return nil, errors.New("no such image")
+		}
+		return &Result{Status: "ok", Stdout: "hi\n", ExitCode: &zero}, nil
+	})
+	const program = `{"language": "python", "source": "print('hi')"}`
+
+	cases := []struct {
+		name, method, path, token, body string
+		status                          int
+		code                            string
+	}{
+		{"a program", "POST", "/v1/run", "s", program, 200, ""},
+		{"no key", "POST", "/v1/run", "", program, 401, "unauthorized"},
+		{"the wrong key", "POST", "/v1/run", "t", program, 401, "unauthorized"},
+		{"a bad request", "POST", "/v1/run", "s", `{"language": "python"}`, 400, "invalid_request"},
+		{"a language with no image", "POST", "/v1/run", "s", `{"language": "go", "source": "x"}`, 400, "unknown_language"},
+		{"too big", "POST", "/v1/run", "s", strings.Repeat("x", maxRequestBytes+1), 413, "request_too_large"},
+		{"another path", "POST", "/run/python", "s", program, 404, "not_found"},
+		{"another method", "GET", "/v1/run", "s", "", 404, "not_found"},
+		{"health", "GET", "/health", "", "", 200, ""},
+		{"languages", "GET", "/v1/languages", "", "", 200, ""},
+	}
+	for _, c := range cases {
+		w := request(handler, c.method, c.path, c.token, c.body)
+		if w.Code != c.status || errorCode(w) != c.code {
+			t.Errorf("%s: got %d %s, want %d %s", c.name, w.Code, w.Body.String(), c.status, c.code)
+		}
+	}
+	if ran == nil || ran.language.ID != "python" || ran.source != "print('hi')" {
+		t.Errorf("ran %+v", ran)
 	}
 
-	if w := post("wrong", `{"source": "echo served"}`); w.Code != http.StatusUnauthorized {
+	fail = true
+	if w := request(handler, "POST", "/v1/run", "s", program); w.Code != 502 || errorCode(w) != "runner_error" {
+		t.Errorf("a runner that fails: got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestServeRunsOnceThenRefuses(t *testing.T) {
+	needLinux(t)
+	python := *runner.Lookup("python")
+	python.SourceFile, python.Run = "main.sh", "sh main.sh"
+	handler := serveHandler(&python, "s", 1)
+	post := func(token, body string) *httptest.ResponseRecorder {
+		return request(handler, http.MethodPost, "/v1/run", token, body)
+	}
+
+	if w := post("wrong", `{"language": "python", "source": "echo served"}`); w.Code != http.StatusUnauthorized {
 		t.Fatalf("got %d without the secret", w.Code)
 	}
-	if w := post("s", `{"source": ""}`); w.Code != http.StatusBadRequest {
+	if w := post("s", `{"language": "python", "source": ""}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("a bad request got %d", w.Code)
 	}
-	first := post("s", `{"source": "echo served"}`)
+	first := post("s", `{"language": "python", "source": "echo served"}`)
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"stdout":"served\n"`) {
 		t.Fatalf("first run: %d %s", first.Code, first.Body.String())
 	}
-	if w := post("s", `{"source": "echo again"}`); w.Code != http.StatusConflict {
+	if w := post("s", `{"language": "python", "source": "echo again"}`); w.Code != http.StatusBadGateway || errorCode(w) != "runner_error" {
 		t.Fatalf("a second run got %d", w.Code)
 	}
-
-	health := httptest.NewRecorder()
-	handler.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/ping", nil))
-	if health.Code != http.StatusOK {
+	if w := request(handler, http.MethodGet, "/ping", "", ""); w.Code != http.StatusOK {
 		t.Fatal("health checks must pass")
 	}
 }
@@ -280,17 +376,28 @@ func TestTheLanguageTable(t *testing.T) {
 	if len(runner.All()) < 10 || runner.Release() < 1 {
 		t.Fatalf("%d languages, release %d", len(runner.All()), runner.Release())
 	}
+	most := runner.MaxLimits()
 	for _, l := range runner.All() {
 		if l.Name == "" || l.Version == "" || l.Image == "" || l.Run == "" || l.Hello == "" || !fileName.MatchString(l.SourceFile) {
 			t.Errorf("%s is missing a setting: %+v", l.ID, l)
 		}
-		if l.Limits.CPUSeconds == 0 || l.Limits.WallSeconds == 0 || l.Limits.MemoryKb == 0 {
-			t.Errorf("%s needs limits", l.ID)
+		for name, limit := range map[string][2]int{
+			"cpuSeconds":  {l.Limits.CPUSeconds, most.CPUSeconds},
+			"wallSeconds": {l.Limits.WallSeconds, most.WallSeconds},
+			"memoryKb":    {l.Limits.MemoryKb, most.MemoryKb},
+			"outputKb":    {l.Limits.OutputKb, most.OutputKb},
+		} {
+			if limit[0] < 1 || limit[0] > limit[1] {
+				t.Errorf("%s's %s is %d, not from 1 to %d", l.ID, name, limit[0], limit[1])
+			}
 		}
 	}
 
 	list, _ := json.Marshal(languageList(runner.All()))
 	if strings.Contains(string(list), `"image"`) || !strings.Contains(string(list), `"id":"python"`) {
-		t.Fatalf("GET /languages should list languages without their images: %s", list)
+		t.Fatalf("GET /v1/languages should list languages without their images: %s", list)
+	}
+	if !strings.Contains(string(list), `"compileCommand":null`) || !strings.Contains(string(list), `"outputKb":1024`) {
+		t.Fatalf("GET /v1/languages should give every field: %s", list)
 	}
 }

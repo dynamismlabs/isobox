@@ -16,20 +16,25 @@ export const bindingFor = (language: string) => language.toUpperCase();
 export const classFor = (language: string) =>
   `${language.charAt(0).toUpperCase()}${language.slice(1)}Runner`;
 
-// POST /run/{language}
-export const languageFromPath = (pathname: string): string | null => {
-  const match = /^\/run\/([a-z]+)$/.exec(pathname);
-  return match && LANGUAGES.includes(match[1]) ? match[1] : null;
-};
-
-// GET /languages: enough about each language to write a program for it, but
-// not how its image is built
+// GET /v1/languages: enough about each language to write a program for it,
+// but not how its image is built
 export const languageList = () => ({
-  languages: Object.entries(table.languages).map(([id, entry]) => {
-    const { name, version, sourceFile, run, limits, hello } = entry as Entry;
-    const compile = (entry as { compile?: string }).compile;
-    return { id, name, version, sourceFile, ...(compile ? { compile } : {}), run, limits, hello };
-  }),
+  languages: Object.entries(table.languages)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([id, entry]) => {
+      const { name, version, sourceFile, run, limits, hello } = entry as Entry;
+      const compile = (entry as { compile?: string }).compile;
+      return {
+        id,
+        name,
+        version,
+        sourceFile,
+        compileCommand: compile ?? null,
+        runCommand: run,
+        limits: { outputKb: table.defaultOutputKb, ...limits },
+        hello,
+      };
+    }),
 });
 
 // "Bearer <secret>", compared in constant time. No secret configured refuses

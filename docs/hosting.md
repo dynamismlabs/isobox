@@ -72,7 +72,7 @@ A small VPS (about €5–15 a month) handles far more runs than Cloudflare does
 
 Anything that runs a container per request can host the images in `serve` mode (`ENTRYPOINT runner-agent serve`, port 8080). For example, Google Cloud Run (with one request per instance), Fly.io Machines, or AWS ECS or Lambda container images. `serve` handles one run and then refuses more (`--max-runs`), so a host that reuses containers must start a new one per run, or every run after the first fails.
 
-Push the images from `node scripts/images.js build --platform linux/amd64` to the host's registry. `node scripts/images.js list` lists their tags. Then put a small router in front, as the Cloudflare Worker is: it maps `/run/{language}` to the language's container and checks the secret.
+Push the images from `node scripts/images.js build --platform linux/amd64` to the host's registry. `node scripts/images.js list` lists their tags. Then put a small router in front, as the Cloudflare Worker is: it checks the secret, and sends each `POST /v1/run` on, as it is, to a container of the `language` in its body.
 
 ## Security
 

@@ -1,0 +1,145 @@
+[
+  { "name": "the smallest request", "body": { "language": "python", "source": "print(1)" } },
+  {
+    "name": "every field",
+    "body": {
+      "language": "cpp",
+      "source": "int main() {}",
+      "stdin": "1 2\n",
+      "limits": { "cpuSeconds": 30, "wallSeconds": 60, "memoryKb": 2048000, "outputKb": 8192 },
+      "env": { "GREETING": "hi", "_x1": "" },
+      "sourceFile": "prog-1.cpp",
+      "compileCommand": "g++ prog-1.cpp",
+      "runCommand": "./a.out"
+    }
+  },
+  { "name": "the smallest limits", "body": { "language": "go", "source": "x", "limits": { "cpuSeconds": 1, "wallSeconds": 1, "memoryKb": 1, "outputKb": 1 } } },
+  { "name": "no limits or variables", "body": { "language": "go", "source": "x", "limits": {}, "env": {} } },
+  {
+    "name": "null for a field left out",
+    "body": { "language": "go", "source": "x", "stdin": null, "limits": null, "env": null, "sourceFile": null, "compileCommand": null, "runCommand": null }
+  },
+  { "name": "null for a limit left out", "body": { "language": "go", "source": "x", "limits": { "cpuSeconds": null } } },
+  { "name": "a whole number written as a decimal", "body": "{\"language\":\"go\",\"source\":\"x\",\"limits\":{\"cpuSeconds\":2.0}}" },
+
+  { "name": "an empty body", "body": "", "error": { "code": "invalid_request", "message": "The body must be a JSON object" } },
+  { "name": "not JSON", "body": "print(1)", "error": { "code": "invalid_request", "message": "The body must be a JSON object" } },
+  { "name": "an array", "body": "[]", "error": { "code": "invalid_request", "message": "The body must be a JSON object" } },
+  { "name": "null", "body": "null", "error": { "code": "invalid_request", "message": "The body must be a JSON object" } },
+  { "name": "a number", "body": "7", "error": { "code": "invalid_request", "message": "The body must be a JSON object" } },
+  {
+    "name": "a misspelled field",
+    "body": { "language": "python", "source": "x", "stdn": "1" },
+    "error": {
+      "code": "invalid_request",
+      "message": "Unknown field: stdn. The fields are language, source, stdin, limits, env, sourceFile, compileCommand, runCommand"
+    }
+  },
+  {
+    "name": "a field in the wrong case",
+    "body": { "Language": "python", "source": "x" },
+    "error": {
+      "code": "invalid_request",
+      "message": "Unknown field: Language. The fields are language, source, stdin, limits, env, sourceFile, compileCommand, runCommand"
+    }
+  },
+  { "name": "no language", "body": { "source": "x" }, "error": { "code": "invalid_request", "message": "language is required" } },
+  { "name": "a null language", "body": { "language": null, "source": "x" }, "error": { "code": "invalid_request", "message": "language is required" } },
+  { "name": "a language that isn't text", "body": { "language": 3, "source": "x" }, "error": { "code": "invalid_request", "message": "language must be a string" } },
+  {
+    "name": "an unknown language",
+    "body": { "language": "cobol", "source": "x" },
+    "error": {
+      "code": "unknown_language",
+      "message": "language must be one of cpp, csharp, go, java, javascript, kotlin, python, rust, swift, typescript"
+    }
+  },
+  {
+    "name": "a name every object has",
+    "body": { "language": "constructor", "source": "x" },
+    "error": {
+      "code": "unknown_language",
+      "message": "language must be one of cpp, csharp, go, java, javascript, kotlin, python, rust, swift, typescript"
+    }
+  },
+  { "name": "no source", "body": { "language": "python" }, "error": { "code": "invalid_request", "message": "source is required" } },
+  { "name": "an empty source", "body": { "language": "python", "source": "" }, "error": { "code": "invalid_request", "message": "source is required" } },
+  { "name": "a source that isn't text", "body": { "language": "python", "source": ["x"] }, "error": { "code": "invalid_request", "message": "source must be a string" } },
+  { "name": "input that isn't text", "body": { "language": "python", "source": "x", "stdin": 5 }, "error": { "code": "invalid_request", "message": "stdin must be a string" } },
+  { "name": "limits that aren't an object", "body": { "language": "python", "source": "x", "limits": 5 }, "error": { "code": "invalid_request", "message": "limits must be an object" } },
+  {
+    "name": "an unknown limit",
+    "body": { "language": "python", "source": "x", "limits": { "timeout": 5 } },
+    "error": { "code": "invalid_request", "message": "Unknown limit: timeout. The limits are cpuSeconds, wallSeconds, memoryKb, outputKb" }
+  },
+  {
+    "name": "too much CPU",
+    "body": { "language": "python", "source": "x", "limits": { "cpuSeconds": 31 } },
+    "error": { "code": "invalid_request", "message": "limits.cpuSeconds must be a whole number from 1 to 30" }
+  },
+  {
+    "name": "too long",
+    "body": { "language": "python", "source": "x", "limits": { "wallSeconds": 61 } },
+    "error": { "code": "invalid_request", "message": "limits.wallSeconds must be a whole number from 1 to 60" }
+  },
+  {
+    "name": "too much memory",
+    "body": { "language": "python", "source": "x", "limits": { "memoryKb": 2048001 } },
+    "error": { "code": "invalid_request", "message": "limits.memoryKb must be a whole number from 1 to 2048000" }
+  },
+  {
+    "name": "too much output",
+    "body": { "language": "python", "source": "x", "limits": { "outputKb": 8193 } },
+    "error": { "code": "invalid_request", "message": "limits.outputKb must be a whole number from 1 to 8192" }
+  },
+  {
+    "name": "a limit of zero",
+    "body": { "language": "python", "source": "x", "limits": { "cpuSeconds": 0 } },
+    "error": { "code": "invalid_request", "message": "limits.cpuSeconds must be a whole number from 1 to 30" }
+  },
+  {
+    "name": "a negative limit",
+    "body": { "language": "python", "source": "x", "limits": { "cpuSeconds": -1 } },
+    "error": { "code": "invalid_request", "message": "limits.cpuSeconds must be a whole number from 1 to 30" }
+  },
+  {
+    "name": "a fraction of a limit",
+    "body": { "language": "python", "source": "x", "limits": { "cpuSeconds": 1.5 } },
+    "error": { "code": "invalid_request", "message": "limits.cpuSeconds must be a whole number from 1 to 30" }
+  },
+  {
+    "name": "an enormous limit",
+    "body": { "language": "python", "source": "x", "limits": { "cpuSeconds": 1e300 } },
+    "error": { "code": "invalid_request", "message": "limits.cpuSeconds must be a whole number from 1 to 30" }
+  },
+  {
+    "name": "a limit that isn't a number",
+    "body": { "language": "python", "source": "x", "limits": { "cpuSeconds": "5" } },
+    "error": { "code": "invalid_request", "message": "limits.cpuSeconds must be a whole number from 1 to 30" }
+  },
+  { "name": "variables that aren't an object", "body": { "language": "python", "source": "x", "env": ["A=1"] }, "error": { "code": "invalid_request", "message": "env must be an object of strings" } },
+  { "name": "a variable that isn't text", "body": { "language": "python", "source": "x", "env": { "A": 1 } }, "error": { "code": "invalid_request", "message": "env must be an object of strings" } },
+  { "name": "a variable with a NUL", "body": { "language": "python", "source": "x", "env": { "A": "a\u0000b" } }, "error": { "code": "invalid_request", "message": "env must be an object of strings" } },
+  {
+    "name": "a bad variable name",
+    "body": { "language": "python", "source": "x", "env": { "A=B": "c" } },
+    "error": { "code": "invalid_request", "message": "env has a bad name: A=B. Names are letters, digits and underscores, and don't start with a digit" }
+  },
+  {
+    "name": "a folder in the file name",
+    "body": { "language": "python", "source": "x", "sourceFile": "../x" },
+    "error": { "code": "invalid_request", "message": "sourceFile must be a plain file name of at most 64 letters, digits, dots, dashes and underscores" }
+  },
+  {
+    "name": "a file name with a line break",
+    "body": { "language": "python", "source": "x", "sourceFile": "x.py\n" },
+    "error": { "code": "invalid_request", "message": "sourceFile must be a plain file name of at most 64 letters, digits, dots, dashes and underscores" }
+  },
+  {
+    "name": "an empty file name",
+    "body": { "language": "python", "source": "x", "sourceFile": "" },
+    "error": { "code": "invalid_request", "message": "sourceFile must be a plain file name of at most 64 letters, digits, dots, dashes and underscores" }
+  },
+  { "name": "an empty command", "body": { "language": "python", "source": "x", "runCommand": "" }, "error": { "code": "invalid_request", "message": "runCommand must be a command of at most 8 KB" } },
+  { "name": "a command with a NUL", "body": { "language": "python", "source": "x", "compileCommand": "a\u0000b" }, "error": { "code": "invalid_request", "message": "compileCommand must be a command of at most 8 KB" } }
+]

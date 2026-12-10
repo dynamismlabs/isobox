@@ -4,309 +4,362 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
-
-	"runner"
 )
 
-// Request is one program to run, in the language of the image the agent is in
-// (or, for the dispatcher, of the URL). Source is required; everything else
-// has a default from languages.json.
-type Request struct {
-	Source string        `json:"source"`
-	Stdin  string        `json:"stdin,omitempty"`
-	Limits runner.Limits `json:"limits"`
-	// Optional: replace the language's own settings, for a caller whose
-	// programs need other flags or a different file name. A program can run
-	// any command in its sandbox anyway, so these grant nothing new.
-	SourceFile string            `json:"sourceFile,omitempty"`
-	Compile    string            `json:"compile,omitempty"`
-	Run        string            `json:"run,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-}
-
-// Response is what happened. Compile is there when the language compiles,
-// and Run when the program got to run. Error is set instead when the runner
-// itself failed, not the program.
-type Response struct {
-	Compile *Compiled `json:"compile,omitempty"`
-	Run     *Ran      `json:"run,omitempty"`
-	Error   string    `json:"error,omitempty"`
-}
-
-// Compiled is the compile step. ExitCode is the compiler's, or 124 when it ran
-// past the compile time limit.
-type Compiled struct {
-	ExitCode int    `json:"exitCode"`
-	Output   string `json:"output"`
-}
-
-// Ran is the program's run. ExitCode is the program's own, 124 when it ran
-// past the wall-clock limit, or 128 plus the signal that ended it: 137
-// (SIGKILL), 139 (SIGSEGV), 152 (SIGXCPU, the CPU limit) or 153 (SIGXFSZ, the
-// output limit).
-type Ran struct {
-	ExitCode    int     `json:"exitCode"`
-	Stdout      string  `json:"stdout"`
-	Stderr      string  `json:"stderr"`
+// Result is what happened to a program (docs/api.md). Every field is always
+// there.
+type Result struct {
+	Status string `json:"status"`
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+	// The program's own exit code, or 128 plus the signal that ended it. Null
+	// when it never ran.
+	ExitCode    *int    `json:"exitCode"`
 	WallSeconds float64 `json:"wallSeconds"`
+	// What the compiler said, whether or not it worked
+	CompileOutput string `json:"compileOutput"`
 }
+
+// A Result's Status
+const (
+	statusOK           = "ok"
+	statusFailed       = "failed"
+	statusCompileError = "compile_error"
+	statusTimedOut     = "timed_out"
+	statusOutOfMemory  = "out_of_memory"
+	statusOutputLimit  = "output_limit"
+)
 
 const (
-	maxRequestBytes = 8 << 20
-	compileSeconds  = 30
-	maxCPUSeconds   = 30
-	maxWallSeconds  = 60
-	maxMemoryKb     = 2048000
-	defaultOutputKb = 1024
-	maxOutputKb     = 8192
-	nobody          = 65534
-	scriptName      = ".run.sh"
+	compileSeconds = 30
+	nobody         = 65534
+	// How often to look at a program's memory and output. It's the only
+	// memory limit on Cloudflare, which gives every container the same
+	// memory, whatever the run asked for.
+	watchEvery = 20 * time.Millisecond
 )
 
-// A source file name: no folders, and not one of the script's own (.stdin...)
-var fileName = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$`)
+// A root agent, as in a container it has to itself, runs programs as nobody.
+// A container that starts as nobody already does.
+func runsAsNobody() bool { return os.Getuid() == 0 }
 
-// job is a request with the language's defaults filled in and its limits
-// checked
-type job struct {
-	language   *runner.Language
-	source     string
-	stdin      string
-	sourceFile string
-	compile    string
-	run        string
-	env        map[string]string
-	limits     runner.Limits
-}
-
-func orDefault(value, fallback int) int {
-	if value > 0 {
-		return value
-	}
-	return fallback
-}
-
-func plan(language *runner.Language, req *Request) (*job, error) {
-	if language == nil {
-		return nil, errors.New("unknown language")
-	}
-	if req.Source == "" {
-		return nil, errors.New("source is required")
-	}
-
-	j := &job{
-		language:   language,
-		source:     req.Source,
-		stdin:      req.Stdin,
-		sourceFile: language.SourceFile,
-		compile:    language.Compile,
-		run:        language.Run,
-		env:        map[string]string{},
-	}
-	if req.SourceFile != "" {
-		j.sourceFile = req.SourceFile
-	}
-	if req.Compile != "" {
-		j.compile = req.Compile
-	}
-	if req.Run != "" {
-		j.run = req.Run
-	}
-	if !fileName.MatchString(j.sourceFile) {
-		return nil, fmt.Errorf("bad sourceFile %q", j.sourceFile)
-	}
-	for key, value := range language.Env {
-		j.env[key] = value
-	}
-	for key, value := range req.Env {
-		// The script's own settings (RUN_*) and the agent's (RUNNER_*) can't be
-		// replaced, or a request could lift its limits
-		if key == "" || strings.ContainsAny(key, "=\x00") || strings.HasPrefix(key, "RUN_") || strings.HasPrefix(key, "RUNNER_") {
-			return nil, fmt.Errorf("bad environment variable %q", key)
-		}
-		j.env[key] = value
-	}
-
-	limits := language.Limits
-	j.limits = runner.Limits{
-		CPUSeconds:  orDefault(req.Limits.CPUSeconds, limits.CPUSeconds),
-		WallSeconds: orDefault(req.Limits.WallSeconds, limits.WallSeconds),
-		MemoryKb:    orDefault(req.Limits.MemoryKb, limits.MemoryKb),
-		OutputKb:    orDefault(req.Limits.OutputKb, orDefault(limits.OutputKb, defaultOutputKb)),
-	}
-	switch {
-	case j.limits.CPUSeconds > maxCPUSeconds:
-		return nil, fmt.Errorf("cpuSeconds can be at most %d", maxCPUSeconds)
-	case j.limits.WallSeconds > maxWallSeconds:
-		return nil, fmt.Errorf("wallSeconds can be at most %d", maxWallSeconds)
-	case j.limits.MemoryKb > maxMemoryKb:
-		return nil, fmt.Errorf("memoryKb can be at most %d", maxMemoryKb)
-	case j.limits.OutputKb > maxOutputKb:
-		return nil, fmt.Errorf("outputKb can be at most %d", maxOutputKb)
-	}
-	return j, nil
-}
-
-// The memory the run's container needs: the program's limit, or the
-// compiler's when that's more
-func (j *job) containerMemoryKb() int {
-	if j.language.CompileMemoryKb > j.limits.MemoryKb {
-		return j.language.CompileMemoryKb
-	}
-	return j.limits.MemoryKb
-}
-
-// How long the whole run may take: compiling, running, and a margin
-func (j *job) timeout() time.Duration {
-	return time.Duration(compileSeconds+j.limits.WallSeconds+15) * time.Second
-}
-
-// The script's environment: the image's own (PATH, JAVA_HOME...), less the
-// agent's settings, then the job's variables, then the script's settings
-func (j *job) scriptEnv(dir string, extra map[string]string) []string {
-	vars := map[string]string{}
+// The environment a program starts with: the image's own (PATH,
+// JAVA_HOME...), less the agent's settings
+func imageEnv() []string {
+	env := []string{}
 	for _, entry := range os.Environ() {
-		parts := strings.SplitN(entry, "=", 2)
-		if len(parts) == 2 && !strings.HasPrefix(parts[0], "RUNNER_") {
-			vars[parts[0]] = parts[1]
+		if !strings.HasPrefix(entry, "RUNNER_") && !strings.HasPrefix(entry, "HOME=") {
+			env = append(env, entry)
 		}
 	}
-	for key, value := range j.env {
-		vars[key] = value
-	}
-	settings := map[string]string{
-		"HOME":                "/tmp",
-		"RUN_DIR":             dir,
-		"RUN_COMPILE":         j.compile,
-		"RUN_COMPILE_SECONDS": strconv.Itoa(compileSeconds),
-		"RUN_PROGRAM":         j.run,
-		"RUN_CPU_SECONDS":     strconv.Itoa(j.limits.CPUSeconds),
-		"RUN_WALL_SECONDS":    strconv.Itoa(j.limits.WallSeconds),
-		// ulimit -f counts 512-byte blocks in dash
-		"RUN_FILE_BLOCKS": strconv.Itoa(j.limits.OutputKb * 2),
-	}
-	for key, value := range extra {
-		settings[key] = value
-	}
-	for key, value := range settings {
-		vars[key] = value
-	}
-	env := make([]string, 0, len(vars))
-	for key, value := range vars {
-		env = append(env, key+"="+value)
-	}
-	return env
+	return append(env, "HOME=/tmp")
 }
 
-func readFile(dir, name string) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(dir, name))
-	return string(data), err == nil
+// step is one command of a run: the compiler, or the program
+type step struct {
+	command string
+	// ulimit lines the shell runs first
+	limits         []string
+	stdin          *os.File
+	stdout, stderr *os.File
+	timeout        time.Duration
+	// What to end it for going over, while it runs. 0 means unwatched.
+	memoryKb, outputKb int
 }
 
-func readNumber(dir, name string) (int, bool) {
-	text, ok := readFile(dir, name)
-	if !ok {
-		return 0, false
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(text))
-	return n, err == nil
+// ending is how a step's command ended
+type ending struct {
+	exitCode    int
+	signal      syscall.Signal
+	cpu         time.Duration
+	wall        time.Duration
+	timedOut    bool
+	outOfMemory bool
 }
 
-// The seconds between the two times the script wrote in .times
-func wallSeconds(dir string) float64 {
-	text, _ := readFile(dir, ".times")
-	fields := strings.Fields(text)
-	if len(fields) != 2 {
-		return 0
+// do runs a step's command in dir, as nobody when the agent is root, in a
+// process group of its own, and ends everything in the group afterwards.
+func (j *job) do(ctx context.Context, dir string, s step) (ending, error) {
+	// The limits come first, with the caller's variables set only after them,
+	// for the command: LD_PRELOAD, say, can't get in before the limits do.
+	script := strings.Join(append(s.limits, `exec env "$@"`), "\n")
+	args := []string{"-c", script, "sh"}
+	for name, value := range j.env {
+		args = append(args, name+"="+value)
 	}
-	started, err1 := strconv.ParseFloat(fields[0], 64)
-	finished, err2 := strconv.ParseFloat(fields[1], 64)
-	if err1 != nil || err2 != nil || finished < started {
-		return 0
-	}
-	return float64(int((finished-started)*1000+0.5)) / 1000
-}
-
-// execute writes the program to a fresh folder, runs the script as nobody
-// (when the agent is root) in its own process group, and reads what happened.
-// Everything it made is removed afterwards.
-func execute(ctx context.Context, j *job, extraEnv map[string]string) Response {
-	dir, err := os.MkdirTemp("", "run-")
-	if err != nil {
-		return Response{Error: "can't make a working folder: " + err.Error()}
-	}
-	defer os.RemoveAll(dir)
-	// The script runs as nobody and writes its results here
-	if err := os.Chmod(dir, 0o777); err != nil {
-		return Response{Error: err.Error()}
-	}
-
-	files := map[string]string{j.sourceFile: j.source, ".stdin": j.stdin, scriptName: runScript}
-	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o666); err != nil {
-			return Response{Error: "can't write " + name + ": " + err.Error()}
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, j.timeout())
-	defer cancel()
-
-	cmd := exec.Command("/bin/sh", filepath.Join(dir, scriptName))
+	cmd := exec.Command("/bin/sh", append(args, "/bin/sh", "-c", s.command)...)
 	cmd.Dir = dir
-	cmd.Env = j.scriptEnv(dir, extraEnv)
+	cmd.Env = imageEnv()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.stdin, s.stdout, s.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if os.Getuid() == 0 {
+	if runsAsNobody() {
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: nobody, Gid: nobody}
 	}
 
+	oomKills := kernelOOMKills()
+	started := time.Now()
 	if err := cmd.Start(); err != nil {
-		return Response{Error: "can't start the run script: " + err.Error()}
+		return ending{}, err
 	}
 
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	pid := cmd.Process.Pid
+	kill := func() { syscall.Kill(-pid, syscall.SIGKILL) }
+	var timedOut, tooBig atomic.Bool
+	done := make(chan struct{})
 
-	select {
-	case <-done:
-	case <-ctx.Done():
-		// The script's own timeouts should have ended it; end everything it started
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
+	timer := time.AfterFunc(s.timeout, func() {
+		timedOut.Store(true)
+		kill()
+	})
+	stop := context.AfterFunc(ctx, kill)
+	go func() {
+		ticker := time.NewTicker(watchEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+			if s.memoryKb > 0 && memoryKb(pid) > s.memoryKb {
+				tooBig.Store(true)
+				kill()
+				return
+			}
+			if s.outputKb > 0 && (full(s.stdout, s.outputKb) || full(s.stderr, s.outputKb)) {
+				kill()
+				return
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	wall := time.Since(started)
+	close(done)
+	timer.Stop()
+	stop()
+	// Anything it left running in the background
+	kill()
+
+	if ctx.Err() != nil {
+		return ending{}, ctx.Err()
 	}
-	// Anything the program left running in the background
-	syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 
-	var response Response
+	state := cmd.ProcessState
+	if state == nil {
+		return ending{}, waitErr
+	}
+	e := ending{cpu: state.UserTime() + state.SystemTime(), wall: wall, outOfMemory: tooBig.Load()}
+	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		e.signal = status.Signal()
+		e.exitCode = 128 + int(e.signal)
+	} else {
+		e.exitCode = state.ExitCode()
+	}
+	// The timer can go off as the command ends by itself; only a kill is a
+	// time-out
+	e.timedOut = timedOut.Load() && e.signal == syscall.SIGKILL && !e.outOfMemory
+	// The kernel may have seen it go over the container's own limit first
+	if e.signal == syscall.SIGKILL && !e.timedOut && oomKills >= 0 {
+		e.outOfMemory = e.outOfMemory || kernelOOMKills() > oomKills
+	}
+	return e, nil
+}
+
+// The lines that limit both steps. Where memory runs out, the kernel is to
+// end the program, not the agent. No core dumps. And at most this many
+// processes: dash calls that limit -p, and other shells -u. It counts all of
+// nobody's processes, so it's for a machine the program has to itself.
+func sharedLimits(processes int) []string {
+	lines := []string{
+		"{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null",
+		"ulimit -c 0",
+	}
+	if processes > 0 {
+		lines = append(lines, fmt.Sprintf("ulimit -p %d 2>/dev/null || ulimit -u %d", processes, processes))
+	}
+	return lines
+}
+
+// The lines that limit the program: CPU seconds, and the size of each file it
+// writes, in 512-byte blocks (dash's unit). Going over either ends it with
+// SIGXCPU or SIGXFSZ. The hard CPU limit, a second later, is for a program
+// that ignores SIGXCPU.
+func (j *job) programLimits() []string {
+	return []string{
+		// The soft limit first: it can't be above the hard one
+		fmt.Sprintf("ulimit -S -t %d", j.limits.CPUSeconds),
+		fmt.Sprintf("ulimit -H -t %d", j.limits.CPUSeconds+1),
+		fmt.Sprintf("ulimit -f %d", j.limits.OutputKb*2),
+	}
+}
+
+// What became of the program
+func (j *job) status(e ending, outputFull bool) string {
+	switch {
+	case e.outOfMemory:
+		return statusOutOfMemory
+	// Python, Java and others ignore SIGXFSZ, so full output says more than
+	// how the program ended
+	case outputFull || e.signal == syscall.SIGXFSZ:
+		return statusOutputLimit
+	case e.timedOut,
+		e.signal == syscall.SIGXCPU,
+		e.signal == syscall.SIGKILL && e.cpu >= time.Duration(j.limits.CPUSeconds)*time.Second:
+		return statusTimedOut
+	// Nothing else here kills it, so where the kernel doesn't say, it was
+	// the kernel, out of memory
+	case e.signal == syscall.SIGKILL && kernelOOMKills() < 0:
+		return statusOutOfMemory
+	case e.exitCode == 0:
+		return statusOK
+	default:
+		return statusFailed
+	}
+}
+
+// folder is where a run keeps its files. The program's own folder is separate
+// from what it reads and writes, which the agent holds open: whatever the
+// program does with files, it can't change what the agent reads back.
+type folder struct {
+	root    string
+	program string
+}
+
+func newFolder() (*folder, error) {
+	root, err := os.MkdirTemp("", "run-")
+	if err != nil {
+		return nil, err
+	}
+	f := &folder{root: root, program: filepath.Join(root, "program")}
+	// The program runs as nobody, and works in its folder
+	for _, err := range []error{
+		os.Chmod(root, 0o711),
+		os.Mkdir(f.program, 0o777),
+		os.Chmod(f.program, 0o777),
+	} {
+		if err != nil {
+			f.remove()
+			return nil, err
+		}
+	}
+	return f, nil
+}
+
+func (f *folder) remove() { os.RemoveAll(f.root) }
+
+// file makes a file for a step's input or output. Anyone can open it, as a
+// program that opens /dev/stdin or /dev/stdout does.
+func (f *folder) file(name, content string) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(f.root, name), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return nil, err
+	}
+	_, writeErr := file.WriteString(content)
+	_, seekErr := file.Seek(0, io.SeekStart)
+	if err := errors.Join(writeErr, seekErr, file.Chmod(0o666)); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// What a step wrote to a file, up to the limit. It's read by position,
+// because the step's command shares the file's own.
+func written(file *os.File, limitKb int) string {
+	data, _ := io.ReadAll(io.NewSectionReader(file, 0, int64(limitKb)<<10))
+	return string(data)
+}
+
+// Whether a step has written as much to a file as it may
+func full(file *os.File, limitKb int) bool {
+	info, err := file.Stat()
+	return err == nil && info.Size() >= int64(limitKb)<<10
+}
+
+func seconds(d time.Duration) float64 {
+	return float64(d.Round(time.Millisecond).Milliseconds()) / 1000
+}
+
+// execute compiles and runs a program in a fresh folder, and removes
+// everything it made. It fails only when the runner does. `processes` caps the
+// program's processes, where it has the machine to itself.
+func execute(ctx context.Context, j *job, processes int) (*Result, error) {
+	f, err := newFolder()
+	if err != nil {
+		return nil, fmt.Errorf("can't make a working folder: %w", err)
+	}
+	defer f.remove()
+
+	if err := os.WriteFile(filepath.Join(f.program, j.sourceFile), []byte(j.source), 0o666); err != nil {
+		return nil, fmt.Errorf("can't write the program: %w", err)
+	}
+
+	files := map[string]*os.File{}
+	for name, content := range map[string]string{"stdin": j.stdin, "stdout": "", "stderr": "", "compiler": "", "empty": ""} {
+		file, err := f.file(name, content)
+		if err != nil {
+			return nil, fmt.Errorf("can't write %s: %w", name, err)
+		}
+		defer file.Close()
+		files[name] = file
+	}
+
+	result := &Result{}
+
 	if j.compile != "" {
-		output, _ := readFile(dir, ".compile_output")
-		status, failed := readNumber(dir, ".compile_status")
-		response.Compile = &Compiled{Output: output}
-		if failed {
-			response.Compile.ExitCode = status
-			return response
+		e, err := j.do(ctx, f.program, step{
+			command: j.compile,
+			limits:  sharedLimits(processes),
+			stdin:   files["empty"],
+			stdout:  files["compiler"],
+			stderr:  files["compiler"],
+			timeout: compileSeconds * time.Second,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("can't compile the program: %w", err)
+		}
+		result.CompileOutput = written(files["compiler"], j.limits.OutputKb)
+		if e.exitCode != 0 {
+			result.Status = statusCompileError
+			switch {
+			case e.timedOut:
+				result.CompileOutput += fmt.Sprintf("\nCompiling took longer than %d seconds.\n", compileSeconds)
+			case e.outOfMemory || e.signal == syscall.SIGKILL:
+				result.CompileOutput += "\nThe compiler ran out of memory.\n"
+			}
+			return result, nil
 		}
 	}
 
-	exitCode, ok := readNumber(dir, ".exit_status")
-	if !ok {
-		response.Error = "the program did not report how it finished"
-		return response
+	e, err := j.do(ctx, f.program, step{
+		// exec, so that the program is the process the agent started, and how
+		// it ended is the agent's to see
+		command:  "exec " + j.run,
+		limits:   append(sharedLimits(processes), j.programLimits()...),
+		stdin:    files["stdin"],
+		stdout:   files["stdout"],
+		stderr:   files["stderr"],
+		timeout:  time.Duration(j.limits.WallSeconds) * time.Second,
+		memoryKb: j.limits.MemoryKb,
+		outputKb: j.limits.OutputKb,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("can't run the program: %w", err)
 	}
-	stdout, _ := readFile(dir, ".stdout")
-	stderr, _ := readFile(dir, ".stderr")
-	response.Run = &Ran{
-		ExitCode:    exitCode,
-		Stdout:      stdout,
-		Stderr:      stderr,
-		WallSeconds: wallSeconds(dir),
-	}
-	return response
+
+	result.Stdout = written(files["stdout"], j.limits.OutputKb)
+	result.Stderr = written(files["stderr"], j.limits.OutputKb)
+	result.Status = j.status(e, full(files["stdout"], j.limits.OutputKb) || full(files["stderr"], j.limits.OutputKb))
+	result.ExitCode = &e.exitCode
+	result.WallSeconds = seconds(e.wall)
+	return result, nil
 }

@@ -13,9 +13,9 @@
 //   node scripts/images.js smoke --url https://runner.example.com [language...]
 //       The same through a running service (RUNNER_SERVICE_SECRET).
 //   node scripts/images.js dispatch [--addr :8787] [--runtime runsc] [--platform linux/amd64]
-//       Runs the dispatcher on this machine: POST /run/{language} runs each
-//       program in a fresh container of the language's image. Needs
-//       RUNNER_SERVICE_SECRET and the images from `build`.
+//       Runs the dispatcher on this machine: POST /v1/run runs each program in
+//       a fresh container of its language's image. Needs RUNNER_SERVICE_SECRET
+//       and the images from `build`.
 
 const fs = require('fs');
 const path = require('path');
@@ -38,9 +38,8 @@ const baseImage = (language, platform = nativePlatform()) => {
   return build && platform !== nativePlatform() ? `${image}-${archOf(platform)}` : image;
 };
 
-// runner/python:3.14.8-slim-r1: the base image's tag and the release, which
-// changes whenever the agent or the run script does. Another platform's image
-// gets a suffix.
+// runner/python:3.14.8-slim-r2: the base image's tag and the release, which
+// changes whenever the agent does. Another platform's image gets a suffix.
 const agentImage = (language, platform = nativePlatform()) =>
   `runner/${language}:${tagOf(LANGUAGES[language].image)}-r${TABLE.release}${
     platform === nativePlatform() ? '' : `-${archOf(platform)}`
@@ -136,7 +135,11 @@ const build = (args) => {
 
 // One hello program, in the image or through a service: its answer, or why not
 const hello = (language, url) => {
-  const request = JSON.stringify({ source: LANGUAGES[language].hello, stdin: 'world\n' });
+  const request = JSON.stringify({
+    language,
+    source: LANGUAGES[language].hello,
+    stdin: 'world\n',
+  });
 
   if (!url) {
     const result = spawnSync(
@@ -178,7 +181,7 @@ const hello = (language, url) => {
       'content-type: application/json',
       '--data-binary',
       '@-',
-      `${url.replace(/\/+$/, '')}/run/${language}`,
+      `${url.replace(/\/+$/, '')}/v1/run`,
     ],
     { input: request, encoding: 'utf8' },
   );
@@ -196,7 +199,7 @@ const smoke = (args) => {
     } catch (error) {
       // reported below
     }
-    const ok = response.run && response.run.stdout.trim() === 'hello, world';
+    const ok = response.status === 'ok' && response.stdout.trim() === 'hello, world';
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     console.log(`${ok ? 'ok  ' : 'FAIL'} ${language} (${seconds} s)${ok ? '' : `: ${answer.trim()}`}`);
     return !ok;

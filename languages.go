@@ -12,7 +12,7 @@ import (
 //go:embed languages.json
 var languagesJSON []byte
 
-// Limits on one run. Zero means the language's default.
+// Limits on one run. In a request, zero means the language's default.
 type Limits struct {
 	CPUSeconds  int `json:"cpuSeconds,omitempty"`
 	WallSeconds int `json:"wallSeconds,omitempty"`
@@ -40,7 +40,11 @@ type Language struct {
 }
 
 type table struct {
-	Release   int                  `json:"release"`
+	Release int `json:"release"`
+	// The output limit of a language that doesn't set its own
+	DefaultOutputKb int `json:"defaultOutputKb"`
+	// The most a request may ask for
+	MaxLimits Limits               `json:"maxLimits"`
 	Languages map[string]*Language `json:"languages"`
 }
 
@@ -51,13 +55,18 @@ var languages = func() table {
 	}
 	for id, language := range t.Languages {
 		language.ID = id
+		if language.Limits.OutputKb == 0 {
+			language.Limits.OutputKb = t.DefaultOutputKb
+		}
 	}
 	return t
 }()
 
-// Release is bumped whenever the agent or the run script changes, and is part
-// of every image tag
+// Release is bumped whenever the agent changes, and is part of every image tag
 func Release() int { return languages.Release }
+
+// MaxLimits is the most a request may ask for
+func MaxLimits() Limits { return languages.MaxLimits }
 
 // Lookup returns a language by its id (python, cpp...), or nil
 func Lookup(id string) *Language { return languages.Languages[id] }
